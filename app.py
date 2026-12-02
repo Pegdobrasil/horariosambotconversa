@@ -2,11 +2,38 @@ from flask import Flask, jsonify, Response, request
 from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 import calendar
+import gzip
 import json
 import os
 import requests
 
 app = Flask(__name__)
+
+
+@app.after_request
+def compactar_consulta(response):
+    # Compress only successful, read-only public representations, never webhook calls.
+    caminho = request.path
+    if (request.method != "GET" or response.status_code != 200
+            or not (caminho == "/" or caminho.startswith("/api/"))
+            or caminho.startswith("/api/botconversa/")
+            or response.is_streamed or response.direct_passthrough
+            or response.headers.get("Content-Encoding")
+            or response.headers.get("Set-Cookie")
+            or response.mimetype not in ("application/json", "text/html")):
+        return response
+    dados = response.get_data()
+    if len(dados) < 1024:
+        return response
+    response.vary.add("Accept-Encoding")
+    if request.accept_encodings["gzip"] <= 0:
+        return response
+    compactados = gzip.compress(dados, compresslevel=4, mtime=0)
+    if len(compactados) < len(dados):
+        response.set_data(compactados)
+        response.headers["Content-Encoding"] = "gzip"
+        response.headers.pop("ETag", None)
+    return response
 
 TIMEZONE_BRASILIA = ZoneInfo("America/Sao_Paulo")
 
@@ -776,7 +803,12 @@ def render_visual(titulo, subtitulo, dados, status_texto=None, calendario=None, 
     if tempo_real:
         script_tempo_real = """
 <script>
+let sincronizandoPeg = false;
+let baseSegundosPeg = null;
+let baseTempoPeg = 0;
 async function atualizarHorarioPeg() {
+  if (document.hidden || sincronizandoPeg) return;
+  sincronizandoPeg = true;
   try {
     const resposta = await fetch("/api/horario", { cache: "no-store" });
     const dados = await resposta.json();
@@ -788,6 +820,11 @@ async function atualizarHorarioPeg() {
 
     if (dataEl) dataEl.textContent = dados.data_extenso;
     if (horaEl) horaEl.textContent = dados.hora_atual;
+    if (/^\d{2}:\d{2}:\d{2}$/.test(dados.hora_atual)) {
+      const partes = dados.hora_atual.split(":").map(Number);
+      baseSegundosPeg = partes[0]*3600 + partes[1]*60 + partes[2];
+      baseTempoPeg = performance.now();
+    }
     if (statusEl) {
       statusEl.textContent = dados.mensagem_atendimento;
       statusEl.classList.remove("open", "closed");
@@ -796,11 +833,18 @@ async function atualizarHorarioPeg() {
     if (jsonEl) jsonEl.textContent = JSON.stringify(dados, null, 2);
   } catch (erro) {
     console.log("Erro ao atualizar horário PEG", erro);
-  }
+  } finally { sincronizandoPeg = false; }
 }
 
 atualizarHorarioPeg();
-setInterval(atualizarHorarioPeg, 1000);
+setInterval(atualizarHorarioPeg, 15000);
+setInterval(() => {
+  if (document.hidden || baseSegundosPeg === null) return;
+  const s = (baseSegundosPeg + Math.floor((performance.now() - baseTempoPeg)/1000)) % 86400;
+  const hora = document.getElementById("horaAtualPeg");
+  if (hora) hora.textContent = [Math.floor(s/3600), Math.floor(s/60)%60, s%60].map(n => String(n).padStart(2,"0")).join(":");
+}, 1000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) atualizarHorarioPeg(); });
 </script>
 """
 
